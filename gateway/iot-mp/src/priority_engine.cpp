@@ -12,6 +12,15 @@ struct CommandSlot {
 // 2 targets (0 = FAN, 1 = LIGHT), 4 priority tiers (0..3)
 static CommandSlot slots[2][4];
 
+static void set_auto_slot(int target, bool action) {
+    CommandSlot &slot = slots[target][SRC_AUTO];
+
+    slot.active = true;
+    slot.action = action;
+    slot.expires_at = 0;
+    slot.command_id[0] = '\0';
+}
+
 // Ring buffer for duplicate command_id detection
 #define HISTORY_SIZE 10
 static char id_history[HISTORY_SIZE][32];
@@ -154,27 +163,35 @@ static void evaluate_local_context() {
   // AUTO tier: Context-aware local rules (active ONLY when offline)
   if (!cloud_connected) {
     if (sensor_stale) {
-      slots[0][SRC_AUTO] = {true, false, 0, ""}; // Fan OFF when sensor is stale
-      slots[1][SRC_AUTO] = {true, false, 0, ""}; // Light OFF when sensor is stale
-      return;
+        set_auto_slot(0, false); // Fan OFF
+        set_auto_slot(1, false); // Light OFF
+        return;
     }
 
     char local_mode[16] = "STUDY";
-    if (xStateMutex != NULL && xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
-      strncpy(local_mode, glob_room_mode, sizeof(local_mode) - 1);
-      local_mode[sizeof(local_mode) - 1] = '\0';
-      xSemaphoreGive(xStateMutex);
+
+    if (xStateMutex != NULL &&
+        xSemaphoreTake(xStateMutex, portMAX_DELAY) == pdTRUE) {
+
+        strncpy(local_mode, glob_room_mode,
+                sizeof(local_mode) - 1);
+
+        local_mode[sizeof(local_mode) - 1] = '\0';
+
+        xSemaphoreGive(xStateMutex);
     }
 
     if (strcmp(local_mode, "AWAY") == 0) {
-      slots[0][SRC_AUTO] = {true, false, 0, ""}; // Fan OFF
-      slots[1][SRC_AUTO] = {true, false, 0, ""}; // Light OFF
+        set_auto_slot(0, false);
+        set_auto_slot(1, false);
+
     } else if (strcmp(local_mode, "SLEEP") == 0) {
-      slots[0][SRC_AUTO] = {true, (glob_temp > 29.0f), 0, ""};
-      slots[1][SRC_AUTO] = {true, false, 0, ""}; // Light OFF in sleep mode
-    } else { // STUDY mode
-      slots[0][SRC_AUTO] = {true, (glob_temp > 30.0f), 0, ""};
-      slots[1][SRC_AUTO] = {true, (glob_light < 300), 0, ""};
+        set_auto_slot(0, glob_temp > 29.0f);
+        set_auto_slot(1, false);
+
+    } else { // STUDY
+        set_auto_slot(0, glob_temp > 30.0f);
+        set_auto_slot(1, glob_light < 300);
     }
   }
 }

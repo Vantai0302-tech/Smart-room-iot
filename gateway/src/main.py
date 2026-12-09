@@ -2,6 +2,7 @@
 import json
 import queue
 import threading
+import getpass
 
 import paho.mqtt.client as mqtt
 
@@ -115,6 +116,12 @@ def main():
         mqtt.CallbackAPIVersion.VERSION2,
         client_id="smartroom-gateway-local"
     )
+    # MQTT Local Authentication
+    local_client.username_pw_set(
+      "smartroom",
+    getpass.getpass("Nhap mat khau MQTT local: ")
+    )
+
 
     local_client.on_connect = on_connect
     local_client.on_message = on_message
