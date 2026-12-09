@@ -7,6 +7,7 @@ import paho.mqtt.client as mqtt
 BROKER = "app.coreiot.io"
 PORT = 1883
 TELEMETRY_TOPIC = "v1/devices/me/telemetry"
+RPC_REQUEST_FILTER = "v1/devices/me/rpc/request/+"
 
 
 class CoreIOTClient:
@@ -17,6 +18,7 @@ class CoreIOTClient:
             raise ValueError("Missing COREIOT_ACCESS_TOKEN")
 
         self.connected = threading.Event()
+        self.on_rpc_request = None
 
         self.client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
@@ -26,12 +28,52 @@ class CoreIOTClient:
         self.client.username_pw_set(token)
         self.client.on_connect = self.on_connect
         self.client.on_disconnect = self.on_disconnect
+        self.client.on_message = self.on_message
+
+    def on_message(self, client, userdata, msg):
+        if (
+            msg.topic.startswith(
+                "v1/devices/me/rpc/request/"
+            )
+            and self.on_rpc_request is not None
+        ):
+            self.on_rpc_request(
+                msg.topic,
+                msg.payload
+            )
+
+    def publish(self, topic, payload, qos=1, retain=False):
+        if not self.connected.is_set():
+            print("[COREIOT] Offline, publish rejected")
+            return False
+
+        result = self.client.publish(
+            topic,
+            payload,
+            qos=qos,
+            retain=retain
+        )
+
+        return result.rc == mqtt.MQTT_ERR_SUCCESS
 
     def on_connect(self, client, userdata, flags,
                    reason_code, properties):
+
         if reason_code == 0:
             self.connected.set()
+
+            rc, mid = client.subscribe(
+                RPC_REQUEST_FILTER,
+                qos=1
+            )
+
+            if rc == mqtt.MQTT_ERR_SUCCESS:
+                print("[COREIOT] RPC subscribed")
+            else:
+                print(f"[COREIOT] RPC subscribe error: {rc}")
+
             print("[COREIOT] Connected")
+
         else:
             self.connected.clear()
             print(f"[COREIOT] Connection failed: {reason_code}")
@@ -74,17 +116,15 @@ class CoreIOTClient:
                 f"Seq={data.get('seq')} "
                 f"MID={result.mid} "
                 f"Wait={elapsed:.2f}s"
-                )
+            )
             raise TimeoutError("Telemetry PUBACK timeout")
-        
+
         print(
             f"[CLOUD ACK] "
             f"Seq={data.get('seq')} "
             f"MID={result.mid} "
             f"Latency={elapsed:.2f}s"
-            )
-
-        
+        )
 
     def close(self):
         self.client.disconnect()
