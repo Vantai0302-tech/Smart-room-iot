@@ -45,7 +45,6 @@ try:
         raise RuntimeError("MQTT connection timeout or authentication failed")
 
     sequence = 0
-
     while True:
         sequence += 1
 
