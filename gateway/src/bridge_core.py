@@ -91,14 +91,51 @@ class Bridge:
             d = json.loads(payload)
             self.cloud.publish(TB_ATTRIBUTES, json.dumps(state_to_cloud(d)))
             self.on_event("state", d)
+
         elif topic == self.t["ack"]:
             ack = json.loads(payload)
-            self.cloud.publish(TB_ATTRIBUTES, json.dumps(state_to_cloud(ack)))
+
+            self.cloud.publish(
+                TB_ATTRIBUTES,
+                json.dumps(state_to_cloud(ack))
+            )
+
             self.on_event("ack", ack)
-            req = self.pending.pop(ack.get("command_id"), None)
+
+            req = self.pending.pop(
+                ack.get("command_id"),
+                None
+            )
+
             if req:
-                self.cloud.publish(TB_RPC_RESP + req[0], json.dumps(
-                    {"status": ack.get("status"), "reason_code": ack.get("reason_code")}))
+                response = {
+                    "status": ack.get("status"),
+                    "reason_code": ack.get("reason_code")
+                }
+
+                result = self.cloud.publish(
+                    TB_RPC_RESP + req[0],
+                    json.dumps(response)
+                )
+
+                if result:
+                    self.log(
+                        f"[RPC RESPONSE] Request={req[0]} "
+                        f"Status={response['status']} "
+                        f"Reason={response['reason_code']}"
+                    )
+                else:
+                    self.log(
+                        f"[RPC RESPONSE ERROR] Request={req[0]} "
+                        "Cloud publish failed"
+                    )
+
+            else:
+                self.log(
+                    f"[ACK UNMATCHED] "
+                    f"Command={ack.get('command_id')}"
+                )
+
         elif topic == self.t["status"]:
             text = payload.decode() if isinstance(payload, bytes) else payload
             self.device_online = text == "online"
@@ -139,4 +176,16 @@ class Bridge:
                 self.on_event("rpc_timeout", {"command_id": cid})
 
     def _reply(self, req_id, status, reason):
-        self.cloud.publish(TB_RPC_RESP + req_id, json.dumps({"status": status, "reason_code": reason}))
+        result = self.cloud.publish(
+            TB_RPC_RESP + req_id,
+            json.dumps({
+                "status": status,
+                "reason_code": reason
+            })
+        )
+
+        self.log(
+            f"[RPC REPLY] Request={req_id} "
+            f"Status={status} Reason={reason} "
+            f"PublishAccepted={bool(result)}"
+        )
