@@ -9,19 +9,33 @@ import paho.mqtt.client as mqtt
 from telemetry_validator import TelemetryValidator
 from coreiot_client import CoreIOTClient
 from bridge_core import Bridge
+from n06_event_store import EventRecorder
+from pathlib import Path
 
 
 # ==========================================
 # CONFIGURATION
 # ==========================================
 
+
 LOCAL_BROKER = "127.0.0.1"
 LOCAL_PORT = 1883
-DEVICE_ID = "nodeA"
+# DEVICE_ID = "nodeA"
+
+# BASE_TOPIC = f"smartroom/{DEVICE_ID}"
+
+# TELEMETRY_TOPIC = f"{BASE_TOPIC}/telemetry"
+# STATE_TOPIC = f"{BASE_TOPIC}/state"
+# ACK_TOPIC = f"{BASE_TOPIC}/ack"
+# STATUS_TOPIC = f"{BASE_TOPIC}/status"
+DEVICE_ID = "nodeB"
 
 BASE_TOPIC = f"smartroom/{DEVICE_ID}"
 
-TELEMETRY_TOPIC = f"{BASE_TOPIC}/telemetry"
+# Du lieu cam bien van thuoc Node A
+TELEMETRY_TOPIC = "smartroom/nodeA/telemetry"
+
+# Trang thai, ACK va online/offline thuoc Node B
 STATE_TOPIC = f"{BASE_TOPIC}/state"
 ACK_TOPIC = f"{BASE_TOPIC}/ack"
 STATUS_TOPIC = f"{BASE_TOPIC}/status"
@@ -37,6 +51,9 @@ telemetry_queue = queue.Queue(maxsize=100)
 bridge = None
 bridge_lock = threading.RLock()
 
+# N06: SQLite event detector/recorder
+n06 = EventRecorder(Path(__file__).with_name("n06_events.db"))
+
 
 # ==========================================
 # LOCAL MQTT CALLBACKS
@@ -50,6 +67,7 @@ def on_connect(client, userdata, flags,
         return
 
     print("[LOCAL] Connected", flush=True)
+    n06.record("LOCAL_MQTT_CONNECTED", "gateway", "INFO", "Gateway kết nối Mosquitto")
 
     topics = [
         TELEMETRY_TOPIC,
@@ -77,6 +95,8 @@ def on_disconnect(client, userdata, flags,
         f"[LOCAL] Disconnected: {reason_code}",
         flush=True
     )
+
+    n06.record("LOCAL_MQTT_DISCONNECTED", "gateway", "WARNING", "Gateway mất kết nối Mosquitto")
 
     with bridge_lock:
         if bridge is not None:
@@ -115,7 +135,10 @@ def on_message(client, userdata, msg):
 
         if not valid:
             print(f"[REJECTED] {reason}", flush=True)
+            n06.invalid_telemetry(data, reason)
             return
+
+        n06.telemetry(data)
 
         try:
             telemetry_queue.put_nowait(data)
@@ -273,7 +296,8 @@ def main():
                 device_id=DEVICE_ID,
                 local=local_client,
                 cloud=cloud,
-                validator=validator
+                validator=validator,
+                on_event=n06.on_bridge_event
             )
 
         cloud.on_rpc_request = handle_cloud_rpc

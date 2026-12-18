@@ -8,6 +8,7 @@ BROKER = "127.0.0.1"
 PORT = 1883
 TOPIC = "smartroom/nodeA/telemetry"
 
+
 connected = threading.Event()
 
 username = input("Nhap username MQTT local: ")

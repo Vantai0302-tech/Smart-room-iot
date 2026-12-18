@@ -5,7 +5,8 @@ import getpass
 import threading
 import paho.mqtt.client as mqtt
 
-BASE = "smartroom/nodeA"
+#BASE = "smartroom/nodeA"
+BASE = "smartroom/nodeB"
 CMD_TOPIC = f"{BASE}/cmd"
 ACK_TOPIC = f"{BASE}/ack"
 STATUS_TOPIC = f"{BASE}/status"
@@ -23,7 +24,8 @@ password = getpass.getpass("MQTT password: ")
 
 client = mqtt.Client(
     mqtt.CallbackAPIVersion.VERSION2,
-    client_id="smartroom-nodeA-rpc-mock"
+    #client_id="smartroom-nodeA-rpc-mock"
+    client_id="smartroom-nodeB-rpc-mock"
 )
 client.username_pw_set(username, password)
 
@@ -62,7 +64,10 @@ def on_message(client, userdata, msg):
         target = cmd["target"]
         action = cmd["action"]
 
-        status = "SUCCESS"
+        #status = "SUCCESS"
+        #reason = "OK"
+
+        status = "APPLIED"
         reason = "OK"
 
         if target not in actual_state or action not in ("ON", "OFF"):

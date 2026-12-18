@@ -65,6 +65,8 @@ class Bridge:
         self.pending = {}          # command_id -> (rpc_request_id, deadline_s)
         self.device_online = False
         self._sensor_ok = None
+        self._last_coreiot_state_signature = None
+        self._last_coreiot_state_time = 0.0
 
     # ---- phía thiết bị -> cloud ----
     def on_local(self, topic, payload):
@@ -89,16 +91,13 @@ class Bridge:
                 self.log(f"[REJECTED] {reason}")
         elif topic == self.t["state"]:
             d = json.loads(payload)
-            self.cloud.publish(TB_ATTRIBUTES, json.dumps(state_to_cloud(d)))
+            self._sync_actual_state(d, "state")
             self.on_event("state", d)
 
         elif topic == self.t["ack"]:
             ack = json.loads(payload)
 
-            self.cloud.publish(
-                TB_ATTRIBUTES,
-                json.dumps(state_to_cloud(ack))
-            )
+            self._sync_actual_state(ack, "ack")
 
             self.on_event("ack", ack)
 
@@ -138,9 +137,61 @@ class Bridge:
 
         elif topic == self.t["status"]:
             text = payload.decode() if isinstance(payload, bytes) else payload
+            previously_online = self.device_online
             self.device_online = text == "online"
+            if self.device_online and not previously_online:
+                self._last_coreiot_state_signature = None
             self.cloud.publish(TB_ATTRIBUTES, json.dumps({"device_online": self.device_online}))
             self.on_event("status", {"online": self.device_online})
+
+    # N06_COREIOT_SYNC_V1
+    def _sync_actual_state(self, payload, origin):
+        """Publish confirmed Node B state to BOTH attributes and latest telemetry.
+
+        The MQTT ACK/status from the device is the source of truth, never the
+        requested UI/RPC value. Repeated 5-second state reports are throttled.
+        """
+        if not isinstance(payload, dict):
+            return
+        actual = payload.get("actual_state")
+        if not isinstance(actual, dict) or type(actual.get("fan")) is not bool or type(actual.get("light")) is not bool:
+            self.log("[COREIOT SYNC SKIP] Missing valid actual_state fan/light")
+            return
+
+        snapshot = {
+            "fan": actual["fan"],
+            "light": actual["light"],
+        }
+        for key in ("mode", "fan_reason", "light_reason"):
+            if isinstance(payload.get(key), str):
+                snapshot[key] = payload[key]
+        for key in ("state_version", "override_remaining_ms"):
+            if type(payload.get(key)) is int and payload[key] >= 0:
+                snapshot[key] = payload[key]
+
+        signature = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+        current = time.monotonic()
+        if (signature == self._last_coreiot_state_signature
+                and current - self._last_coreiot_state_time < 30.0):
+            return
+
+        body = json.dumps(snapshot, ensure_ascii=False)
+        try:
+            attr_ok = self.cloud.publish(TB_ATTRIBUTES, body, qos=1, retain=False)
+            tele_ok = self.cloud.publish(TB_TELEMETRY, body, qos=1, retain=False)
+        except (OSError, ConnectionError, TimeoutError, RuntimeError) as error:
+            self.log(f"[COREIOT SYNC ERROR] {error}")
+            return
+
+        # The cloud adapter returns False when disconnected. Some test doubles
+        # return None; count only an explicit False as rejection.
+        if attr_ok is not False and tele_ok is not False:
+            self._last_coreiot_state_signature = signature
+            self._last_coreiot_state_time = current
+            self.log(f"[COREIOT STATE SYNC] via={origin} fan={snapshot['fan']} "
+                     f"light={snapshot['light']} version={snapshot.get('state_version', '?')}")
+        else:
+            self.log("[COREIOT SYNC RETRY] Cloud offline or publish not accepted")
 
     def _set_sensor_ok(self, ok):
         if ok != self._sensor_ok:       # chỉ báo khi đổi trạng thái
