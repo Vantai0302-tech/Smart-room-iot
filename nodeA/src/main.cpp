@@ -2,11 +2,12 @@
 #include <Arduino.h>
 #include "hw_sensors.h"
 #include "network_transport.h"
+#include "espnow_tx.h"
 
 // Du lieu cam bien that tu Node A
 static void on_sample(const sensor_data_t *s) {
-    // Gui MQTT: smartroom/nodeA/telemetry
     network_publish_telemetry(s);
+    espnow_tx_send(s);
 
     Serial.printf(
         "[NODE A] T=%.1f C | H=%.1f %% | LUX=%.1f | DOOR=%s | VALID=%d\n",

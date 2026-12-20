@@ -1,7 +1,4 @@
-"""Lõi cầu nối Gateway: dịch bản tin giữa thiết bị (MQTT cục bộ) và CoreIOT (ThingsBoard MQTT).
-Dùng TelemetryValidator của TV3 để kiểm tra telemetry. Không import thư viện mạng nên test được ngay.
-Topic thiết bị: smartroom/<device_id>/{telemetry,state,ack,cmd,status}.
-"""
+
 import json
 import time
 import uuid
@@ -16,6 +13,15 @@ RPC_TARGETS = {"setFan": "fan", "setLight": "light"}   # TV3 đối chiếu vớ
 COMMAND_TTL_MS = 10_000      # lệnh quá 10 giây là lệnh cũ
 RPC_TIMEOUT_S = 10.0         # chờ ACK từ thiết bị tối đa 10 giây
 TELEMETRY_KEYS = ("temperature_c", "humidity_pct", "light_lux", "door_open")
+# Sự kiện được phép chuyển tiếp lên RuleChain SmartRoom_DecisionTrace.
+# Việc có tên trong tập này KHÔNG có nghĩa firmware Node B đã phát ra sự kiện.
+TRACE_EVENT_TYPES = frozenset({
+    "COMMAND_ACCEPTED", "COMMAND_REJECTED", "COMMAND_CONFLICT",
+    "OVERRIDE_EXPIRED", "OVERRIDE_RELEASED", "STATE_CHANGED",
+    "SENSOR_STALE", "SENSOR_RECOVERED", "SAFETY_CLEARED",
+    "CLOUD_DISCONNECTED", "STATE_RECONCILED",
+})
+TRACE_TARGETS = frozenset({"FAN", "LIGHT", "SYSTEM"})
 
 
 def now_ms():
@@ -23,8 +29,17 @@ def now_ms():
 
 
 def topics(device_id):
-    return {k: f"{LOCAL}/{device_id}/{k}" for k in ("telemetry", "state", "ack", "cmd", "status")}
-
+    return {
+        k: f"{LOCAL}/{device_id}/{k}"
+        for k in (
+            "telemetry",
+            "state",
+            "ack",
+            "cmd",
+            "status",
+            "trace"
+        )
+    }
 
 def rpc_to_command(method, params, now, new_id=lambda: "gw-" + uuid.uuid4().hex[:12]):
     """RPC của CoreIOT -> lệnh gửi thiết bị. Trả về None nếu method/params không hợp lệ."""
@@ -67,6 +82,7 @@ class Bridge:
         self._sensor_ok = None
         self._last_coreiot_state_signature = None
         self._last_coreiot_state_time = 0.0
+        self._last_trace_ts = 0  # UTC millis, monotonically increasing per Gateway process
 
     # ---- phía thiết bị -> cloud ----
     def on_local(self, topic, payload):
@@ -89,6 +105,69 @@ class Bridge:
                 if reason == "SENSOR_ERROR":    # báo CoreIOT để RuleChain/dashboard cảnh báo cảm biến lỗi
                     self._set_sensor_ok(False)
                 self.log(f"[REJECTED] {reason}")
+        elif topic == self.t["trace"]:
+            # Node B -> local MQTT -> Gateway -> CoreIoT telemetry.
+            # Kênh trace độc lập, không đổi luồng Node A sensor / Node B ACK.
+            event = json.loads(payload)
+            if not isinstance(event, dict):
+                self.log("[TRACE REJECT] Expected JSON object")
+                return
+            if event.get("device_id") != "nodeB":
+                self.log("[TRACE REJECT] Invalid device_id")
+                return
+
+            event_type = event.get("trace_event")
+            reason = event.get("trace_reason", "")
+            command_id = event.get("trace_command_id", "")
+            target = event.get("trace_target", "SYSTEM")
+            source = event.get("trace_source", -1)
+
+            if not isinstance(event_type, str) or event_type not in TRACE_EVENT_TYPES:
+                self.log("[TRACE REJECT] Unsupported trace_event")
+                return
+            if not isinstance(reason, str) or len(reason) > 64:
+                self.log("[TRACE REJECT] Invalid trace_reason")
+                return
+            if not isinstance(command_id, str) or len(command_id) >= 32:
+                self.log("[TRACE REJECT] Invalid trace_command_id")
+                return
+            if not isinstance(target, str) or target not in TRACE_TARGETS:
+                self.log("[TRACE REJECT] Invalid trace_target")
+                return
+            if type(source) is not int or source not in (-1, 0, 1, 2, 3):
+                self.log("[TRACE REJECT] Invalid trace_source")
+                return
+
+            # ESP32 chỉ có millis() từ lúc boot. Sử dụng UTC milliseconds
+            # của Gateway để Save Time Series đọc từ metadata.ts.
+            timestamp = max(int(self.clock()), self._last_trace_ts + 1)
+            trace = {
+                "device_id": "nodeB",
+                "trace_event": event_type,
+                "trace_reason": reason,
+                "trace_command_id": command_id,
+                "trace_target": target,
+                "trace_source": source,
+                "trace_timestamp": timestamp,
+            }
+
+            try:
+                accepted = self.cloud.publish(
+                    TB_TELEMETRY, json.dumps(trace, ensure_ascii=False),
+                    qos=1, retain=False,
+                )
+            except (OSError, ConnectionError, TimeoutError, RuntimeError) as error:
+                self.log(f"[TRACE CLOUD ERROR] {error}")
+                return
+            if accepted is False:
+                self.log("[TRACE CLOUD ERROR] CoreIoT offline/publish rejected")
+                return
+
+            self._last_trace_ts = timestamp
+            self.on_event("trace", trace)
+            self.log(f"[TRACE COREIOT] event={event_type} reason={reason} "
+                     f"id={command_id or '-'} ts={timestamp}")
+
         elif topic == self.t["state"]:
             d = json.loads(payload)
             self._sync_actual_state(d, "state")

@@ -17,7 +17,7 @@
 #include <WiFi.h>
 #include <PubSubClient.h>
 #include <Preferences.h>
-
+#include "espnow_tx.h"
 #include "secrets.h"
 #include "network_transport.h"
 
@@ -301,6 +301,7 @@ static void net_task(void *arg)
 
             // Run TCP test once per WiFi connection
             test_mqtt_tcp_connection();
+            espnow_tx_init();
         }
 
         // =====================================

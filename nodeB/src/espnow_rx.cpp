@@ -1,56 +1,78 @@
 #include "espnow_rx.h"
+#include "espnow_packet_v2.h"
+#include "global.h"
+#include <Arduino.h>
+#include <WiFi.h>
 #include <esp_now.h>
 #include <esp_idf_version.h>
-#include <WiFi.h>
+#include <string.h>
 
-static volatile unsigned long last_rx_ms = 0;
-static bool stale_reported = false;
+// Wi-Fi callback is time-sensitive; only copy the packet to a queue there.
+static QueueHandle_t s_packet_queue = nullptr;
+static bool s_ready = false;
+static uint32_t s_received = 0;
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
-static void on_espnow_recv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+static void on_espnow_recv(const esp_now_recv_info_t *info,
+                           const uint8_t *data, int len) {
+    (void)info;
 #else
-static void on_espnow_recv(const uint8_t* mac, const uint8_t* data, int len) {
+static void on_espnow_recv(const uint8_t *mac,
+                           const uint8_t *data, int len) {
+    (void)mac;
 #endif
-  if (len != sizeof(SensorPacket)) return;
-
-  SensorPacket pkt;
-  memcpy(&pkt, data, sizeof(SensorPacket));
-  if (pkt.ver != 1) return;
-
-  glob_temp      = pkt.temp;
-  glob_hum       = pkt.hum;
-  glob_light     = pkt.lux;
-  glob_door_open = (pkt.door != 0);
-
-  last_rx_ms   = millis();
-  sensor_stale = false;
+    if (len != (int)sizeof(EspNowSensorPacketV2) || !s_packet_queue) return;
+    EspNowSensorPacketV2 pkt;
+    memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.ver != 2 || pkt.valid > 1 || pkt.door > 1) return;
+    xQueueSend(s_packet_queue, &pkt, 0); // No blocking in Wi-Fi callback.
 }
 
-void espnow_rx_init() {
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("[ESPNOW] Init failed!");
-    return;
-  }
-  esp_now_register_recv_cb(on_espnow_recv);
-  last_rx_ms = millis();
-  Serial.println("[ESPNOW] Receiver ready");
-}
-
-void espnow_check_stale() {
-  if (SIM_MODE) {
-    sensor_stale = false;
-    return;
-  }
-
-  if (millis() - last_rx_ms > 30000) {
-    sensor_stale = true;
-    if (!stale_reported && xTraceQueue != NULL) {
-      stale_reported = true;
-      TraceEvent ev = {"SENSOR_STALE", "", "SYSTEM", "NODE_A_TIMEOUT", -1};
-      xQueueSend(xTraceQueue, &ev, 0);
-      Serial.println("[TRACE] SENSOR_STALE | Node A timeout > 30s");
+bool espnow_rx_init() {
+    if (s_ready) return true;
+    if (WiFi.status() != WL_CONNECTED) return false;
+    if (!xSensorQueue) {
+        Serial.println("[ESPNOW RX] xSensorQueue not ready");
+        return false;
     }
-  } else {
-    stale_reported = false;
-  }
+    if (!s_packet_queue) s_packet_queue = xQueueCreate(8, sizeof(EspNowSensorPacketV2));
+    if (!s_packet_queue) {
+        Serial.println("[ESPNOW RX] Cannot create packet queue");
+        return false;
+    }
+    esp_err_t e = esp_now_init();
+    if (e != ESP_OK) {
+        Serial.printf("[ESPNOW RX] esp_now_init failed: %d\n", (int)e);
+        return false;
+    }
+    e = esp_now_register_recv_cb(on_espnow_recv);
+    if (e != ESP_OK) {
+        Serial.printf("[ESPNOW RX] register_recv_cb failed: %d\n", (int)e);
+        esp_now_deinit();
+        return false;
+    }
+    s_ready = true;
+    Serial.printf("[ESPNOW RX] Ready | Node B MAC=%s | channel=%d\n",
+                  WiFi.macAddress().c_str(), WiFi.channel());
+    return true;
+}
+
+void espnow_rx_poll() {
+    if (!s_ready || !s_packet_queue || !xSensorQueue) return;
+    EspNowSensorPacketV2 pkt;
+    int drained = 0;
+    while (drained++ < 8 && xQueueReceive(s_packet_queue, &pkt, 0) == pdTRUE) {
+        SensorUpdate update = {};
+        update.temperature_c = pkt.temp;
+        update.humidity_pct = pkt.hum;
+        update.light_lux = pkt.lux;
+        update.door_open = (pkt.door != 0);
+        update.valid = (pkt.valid != 0);
+        xQueueOverwrite(xSensorQueue, &update);
+        ++s_received;
+        Serial.printf("[ESPNOW RX] seq=%lu valid=%u T=%.1f H=%.1f lux=%d total=%lu\n",
+                      (unsigned long)pkt.seq, (unsigned)pkt.valid,
+                      pkt.temp, pkt.hum, (int)pkt.lux,
+                      (unsigned long)s_received);
+    }
 }

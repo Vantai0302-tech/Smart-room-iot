@@ -3,6 +3,8 @@
 #include "priority_engine.h"
 #include "mqtt_cloud.h"
 #include "espnow_rx.h"
+#include <WiFi.h>
+
 
 QueueHandle_t xSensorQueue = nullptr;
 // Serial command parser for local conflict testing
@@ -63,13 +65,21 @@ static void handle_serial_test() {
 
 // Core 0: Network, MQTT & Cloud FSM
 void task_mqtt_cloud(void* pvParameters) {
-  mqtt_init();
-  //espnow_rx_init();
+    mqtt_init();
 
-  for (;;) {
-    mqtt_loop();
-    vTaskDelay(pdMS_TO_TICKS(10));
-  }
+    bool espnow_started = false;
+
+    for (;;) {
+        if (!espnow_started &&
+            WiFi.status() == WL_CONNECTED) {
+            espnow_started = espnow_rx_init();
+        }
+
+        espnow_rx_poll();
+        mqtt_loop();
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
 }
 
 // Core 1: Deterministic Priority Engine (100ms cycle)

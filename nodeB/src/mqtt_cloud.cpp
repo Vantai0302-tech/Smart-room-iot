@@ -10,6 +10,7 @@
 static constexpr char BASE[] = "smartroom/nodeB";
 static constexpr char TOPIC_CMD[] = "smartroom/nodeB/cmd";
 static constexpr char TOPIC_ACK[] = "smartroom/nodeB/ack";
+static constexpr char TOPIC_TRACE[] = "smartroom/nodeB/trace";
 static constexpr char TOPIC_STATE[] = "smartroom/nodeB/state";
 static constexpr char TOPIC_STATUS[] = "smartroom/nodeB/status";
 static constexpr char TOPIC_NODEA_TELEMETRY[] = "smartroom/nodeA/telemetry";
@@ -315,11 +316,38 @@ void mqtt_publish_telemetry() {
   publishState();
 }
 
+
+static bool publishTraceEvent(const TraceEvent& ev) {
+    JsonDocument doc;
+
+    doc["device_id"] = "nodeB";
+    doc["trace_event"] = ev.type;
+    doc["trace_reason"] = ev.reason;
+    doc["trace_command_id"] = ev.command_id;
+    doc["trace_target"] = ev.target;
+    doc["trace_source"] = ev.src;
+
+    // Gateway sẽ bổ sung UTC timestamp.
+    return publishJson(TOPIC_TRACE, doc, false);
+}
+
+
 static void processTraceEvents() {
   if (!xTraceQueue || !mqttClient.connected()) return;
   TraceEvent ev;
   while (xQueueReceive(xTraceQueue, &ev, 0) == pdTRUE) {
     Serial.printf("[TRACE EVENT] %s id=%s reason=%s\n", ev.type, ev.command_id, ev.reason);
+    
+    bool published = publishTraceEvent(ev);
+
+    Serial.printf(
+      "[TRACE MQTT] event=%s result=%s\n",
+       ev.type,
+      published ? "OK" : "FAILED"
+    );
+
+if (!*ev.command_id) continue;
+
     if (!*ev.command_id) continue;
     if (strcmp(ev.type, "COMMAND_ACCEPTED") == 0) {
       enqueueOutcome(ev.command_id, "APPLIED", "OK");
@@ -356,6 +384,12 @@ void mqtt_loop() {
     case STATE_BOOT:
       if (wifi_connected) {
         Serial.printf("[WiFi] Connected IP=%s\n", WiFi.localIP().toString().c_str());
+
+        Serial.printf(
+        "[ESPNOW] Node B STA MAC=%s | Channel=%d\n",
+        WiFi.macAddress().c_str(),
+        WiFi.channel()
+    );
         current_fsm_state = STATE_OFFLINE_FALLBACK;
       }
       break;
@@ -376,9 +410,28 @@ void mqtt_loop() {
       }
       break;
     case STATE_OFFLINE_FALLBACK:
-      cloud_connected = false;
-      if (wifi_connected && millis() - lastReconnectAttempt >= 3000) {
+    cloud_connected = false;
+
+    if (wifi_connected && millis() - lastReconnectAttempt >= 3000) {
         lastReconnectAttempt = millis();
+
+        // ===== KIEM TRA TCP DEN MQTT BROKER =====
+        WiFiClient tcpTest;
+
+        Serial.printf("[TCP TEST] Node IP=%s\n",
+                      WiFi.localIP().toString().c_str());
+
+        Serial.printf("[TCP TEST] Broker=%s:%d\n",
+                      MQTT_HOST, MQTT_PORT);
+
+        bool tcpOK = tcpTest.connect(MQTT_HOST, MQTT_PORT, 3000);
+
+        Serial.printf("[TCP TEST] %s\n",
+                      tcpOK ? "SUCCESS" : "FAILED");
+
+        tcpTest.stop();
+        // ===== KET THUC TCP TEST =====
+
         if (mqttClient.connect(CLIENT_ID, MQTT_USER, MQTT_PASSWORD,
                                TOPIC_STATUS, 1, true, "offline", true)) {
           failCount = 0;
