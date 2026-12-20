@@ -61,6 +61,7 @@ h1,h2,h3,p,label{color:#253660!important}
 .st-key-fan_on button{background:#4c88f8!important;color:white!important;border:0!important}
 .st-key-light_on button{background:#fb639e!important;color:white!important;border:0!important}
 .st-key-fan_off button,.st-key-light_off button{background:#f1f4fb!important;color:#5b6f9c!important}
+.st-key-fan_auto button,.st-key-light_auto button{background:#e5f6ef!important;color:#167f66!important;border-color:#c8eadc!important}
 [data-testid="stVerticalBlockBorderWrapper"]>div{border-radius:24px!important;background:white!important;border-color:#e5eafb!important;box-shadow:0 9px 24px #556d9720!important}
 [data-testid="stExpander"]{border:1px solid #e5eafb!important;border-radius:15px!important;background:#fff!important}
 [data-testid="stDataFrame"]{border-radius:12px!important;overflow:hidden}
@@ -193,17 +194,28 @@ class LiveMQTT:
         with self.lock:
             return {k:(v.copy() if isinstance(v,dict) else v) for k,v in self.data.items()}
 
-    def publish(self, target: str, value: bool) -> str:
-        if target not in ("fan","light") or type(value) is not bool:
+    def publish(self, target: str, value: bool | None) -> str:
+        """Publish ON/OFF, or RELEASE (value=None) to return control to AUTO."""
+        if target not in ("fan", "light") or (
+            value is not None and type(value) is not bool
+        ):
             raise ValueError("Lệnh điều khiển không hợp lệ")
         snap = self.snapshot()
         if not snap["connected"] or snap["status"] != "online":
             raise ConnectionError("MQTT hoặc Node B chưa online")
         now = int(time.time()*1000)
         cid = "ui-"+uuid.uuid4().hex[:12]
-        d = {"command_id":cid,"target":target,"action":"ON" if value else "OFF",
-             "source":"cloud","duration_ms":0,"issued_at_ms":now,
-             "expires_at_ms":now+10000,"policy_version":1}
+        action = "RELEASE" if value is None else "ON" if value else "OFF"
+        d = {
+            "command_id": cid,
+            "target": target,
+            "action": action,
+            "source": "cloud",
+            "duration_ms": 0,
+            "issued_at_ms": now,
+            "expires_at_ms": now + 10000,
+            "policy_version": 1,
+        }
         inf = self.client.publish(CMD_TOPIC,json.dumps(d,separators=(",",":")),qos=1,retain=False)
         if inf.rc != mqtt.MQTT_ERR_SUCCESS:
             raise ConnectionError(f"MQTT publish error {inf.rc}")
@@ -472,24 +484,40 @@ def render_dashboard():
             can_send = bool(live and node_b)
             for target, icon, label, value in (("fan","🌀","Quạt",fan),("light","💡","Đèn",light)):
                 st.markdown(f'<div class="control-title">{icon} {label}</div>',unsafe_allow_html=True)
-                lcol, rcol = st.columns(2,gap="small")
+                lcol, mcol, rcol = st.columns(3, gap="small")
                 with lcol:
-                    clicked_on = st.button("Bật",use_container_width=True,disabled=not can_send,
-                                           key=f"{target}_on")
+                    clicked_on = st.button("Bật", use_container_width=True,
+                                           disabled=not can_send, key=f"{target}_on")
+                with mcol:
+                    clicked_off = st.button("Tắt", use_container_width=True,
+                                            disabled=not can_send, key=f"{target}_off")
                 with rcol:
-                    clicked_off = st.button("Tắt",use_container_width=True,disabled=not can_send,
-                                            key=f"{target}_off")
+                    clicked_auto = st.button("↩ AUTO", use_container_width=True,
+                                             disabled=not can_send, key=f"{target}_auto")
                 st.markdown(f'<div class="device-result {"on" if value is True else "off"}">'
                             f'{escape(format_state(value))}</div>',unsafe_allow_html=True)
-                if clicked_on or clicked_off:
+                if clicked_on or clicked_off or clicked_auto:
                     try:
-                        desired = bool(clicked_on)
+                        if clicked_auto:
+                            desired = None
+                            action = "RELEASE"
+                            action_label = "TRỞ VỀ AUTO"
+                        elif clicked_on:
+                            desired = True
+                            action = "ON"
+                            action_label = "BẬT"
+                        else:
+                            desired = False
+                            action = "OFF"
+                            action_label = "TẮT"
+
                         cid = live.publish(target, desired)
-                        st.session_state["n06_pending"] = (cid,time.time())
+                        st.session_state["n06_pending"] = (cid, time.time())
                         recorder().record(
                             "UI_COMMAND_SENT", "nodeB", "INFO",
-                            description=f"Gửi lệnh {label} {'BẬT' if desired else 'TẮT'}",
-                            command_id=cid,details={"target":target,"action":"ON" if desired else "OFF"},
+                            description=f"Gửi lệnh {label} {action_label}",
+                            command_id=cid,
+                            details={"target": target, "action": action},
                         )
                         st.toast("Đã gửi yêu cầu đến Node B")
                     except (OSError, ValueError, ConnectionError, RuntimeError, TimeoutError, sqlite3.Error) as err:
